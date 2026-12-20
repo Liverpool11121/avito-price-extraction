@@ -68,10 +68,13 @@ def blend(first, second):
     return .25 * first + .75 * second
 
 
-def ensemble_scores(train, held, first):
-    if not len(first):
-        return first
+def dialogue_scores(train, held):
+    if not any(c.candidates for c in held):
+        return np.empty(0)
     models = boost(dialogue_matrix(train), labels(train), 450)
     x = dialogue_matrix(held)
-    second = np.mean([m.predict_proba(x)[:, 1] for m in models], axis=0)
-    return blend(first, second)
+    return np.mean([m.predict_proba(x)[:, 1] for m in models], axis=0)
+
+
+def ensemble_scores(train, held, first):
+    return blend(first, dialogue_scores(train, held))
