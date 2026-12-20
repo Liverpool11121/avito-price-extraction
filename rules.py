@@ -1,7 +1,5 @@
 import re
 
-from amounts import parse_amount, ratio
-
 BUDGET = re.compile(
     r"(?:ближе к|в рай[оа]не|в райне|максимум|потолок|ориентир\w*|в пределах|бюджет|цену вижу)"
     r"\W*(?:в|до|примерно|около)?\W*$"
@@ -15,31 +13,6 @@ CORRECTION = re.compile(r"\b(?:ошиб(?:ся|лась)|опечатка|име
 REFUSAL = r"не (?:готов[аы]?(?: купить| брать| забрать| платить)?|куплю|возьму|заберу|потяну|дам)"
 FEE = r"(?:доставк[ауи]|доплат[ауые]|скидк[ауи])"
 CURRENCY_END = re.compile(r"(?:[₽$€]|руб\w*|[рp]|тр)\.?$")
-UNIT = re.compile(r"^(?:соток|метр|кв\b|км|этаж|лет\b|штук|шт\b|минут|час|дней|год|г\b|кг\b|см\b)")
-YEAR = re.compile(r"(?:19|20)\d\d")
-ASK_BUDGET = re.compile(r"бюджет|рассчитыв|какую сумму|сколько готовы|какая цена")
-DIRECT = re.compile(r"\b(?:могу предложить|предлагаю|моя цена|дам|готов (?:купить|забрать) за|"
-                    r"заберу за|бюджет|могу дать|на руках|могу отдать|максимум|потолок|"
-                    r"рассчитываю на|предложить)\s*$")
-BUY = re.compile(r"\b(?:заберу|возьму|куплю|беру|приобрету|могу дать|согласны|отдадите)\b")
-
-
-def non_price(chat, span, left, right):
-    price = span.text.lower()
-    if CURRENCY_END.search(price):
-        return False
-    if UNIT.match(right) or re.match(r"^:\d\d\b", right) or re.search(r"\d{1,2}:$", left):
-        return True
-    if re.fullmatch(r"\d{1,2}[./]\d{1,2}[./]\d{2,4}", price):
-        return True
-    if not YEAR.fullmatch(price):
-        return False
-    prev = chat.messages[span.turn - 1] if span.turn else None
-    question = prev["text"].lower() if prev and prev["side"] else ""
-    if BUDGET.search(left) or ASK_BUDGET.search(question):
-        return False
-    return bool(re.search(r"\b(?:год\w*|конца|начала|в|с|после)\W*$", left)
-                or re.search(r"\bгод[ау]?\b", question))
 
 
 def rejected(left, right):
@@ -58,19 +31,12 @@ def superseded(chat, span):
         if later[:2] <= span[:2]:
             continue
         msg = chat.messages[later.turn]["text"].lower()
-        left, right = msg[:later.start].rstrip(), msg[later.end:].lstrip()
-        if later.turn - span.turn > 2 or not CORRECTION.search(left):
-            return False
-        if non_price(chat, later, left, right) or rejected(left, right):
-            return False
-        old, new = parse_amount(span.text), parse_amount(later.text)
-        if old[1] is None and new[1] is None:
-            return bool(old[0] and new[0] and .5 <= new[0] / old[0] <= 2)
-        return .5 <= ratio(new, old) <= 2
+        if CORRECTION.search(msg[:later.start].rstrip()):
+            return True
     return False
 
 
-def adjust(chat, span, score, *, budget=True):
+def adjust(chat, span, score):
     text = chat.messages[span.turn]["text"].lower()
     left = text[:span.start].rstrip()[-44:]
     right = text[span.end:].lstrip()[:40]
@@ -79,21 +45,22 @@ def adjust(chat, span, score, *, budget=True):
 
     if rejected(left, right) or superseded(chat, span):
         return 0.
-    if non_price(chat, span, left, right):
-        return score * .25
-    if budget and chat.vertical in ("Services", "Realty"):
-        if BUDGET.search(left) and parse_amount(price)[1] is not None:
-            score = max(score, min(.45, 5 * score))
+    if chat.vertical in ("Services", "Realty"):
+        if BUDGET.search(left) and re.search(r"[₽рк]|тыс|млн|миллион", price):
+            score = max(score, .45)
         elif BUDGET.search(left) or OFFER.search(local):
-            score += min(score, .15)
+            score += .15
+        if re.fullmatch(r"(?:19|20)\d\d", price) and re.search(r"\b(?:в|с|до|от|конца|начала|после)\W*$", left):
+            score *= .25
 
     identifier = re.search(r"\b(артикул|код|номер|модель|тн вэд|индекс|серия)\W*$", left)
     model = re.search(r"\b[a-z]{2,}[- /]*$", left) and not re.search(r"[₽рк]", price)
     quantity = price in {"один", "одна", "два", "две", "три", "четыре"}
     if identifier or model or quantity or re.fullmatch(r"\d{9,}", price) or PAST.search(local):
         return score * .15
+    unit = re.match(r"^(?:соток|метр|кв\b|км|этаж|лет\b|штук|шт\b|минут|часа|дней)", right)
+    if unit and not CURRENCY_END.search(price):
+        return score * .25
     if re.match(r"^[-–—]\s*\d", right) or (left.endswith("от") and re.match(r"до\s+\d", right)):
         return score * .25
-    if chat.vertical in ("Goods", "Transport") and (DIRECT.search(left) or BUY.search(local)):
-        return 2 * score / (1 + score)
     return score

@@ -3,15 +3,14 @@ from typing import NamedTuple
 import numpy as np
 from catboost import CatBoostClassifier
 
-from amounts import parse_amount, ratio
 from evaluation import labels
-from features import features
+from features import features, parse_amount, ratio
 from prices import NONE
 from rules import adjust
 from text_features import fit_text, text_scores
 
 
-THRESHOLDS = {"Goods": .50, "Transport": .50, "Realty": .50, "Services": .35}
+THRESHOLDS = {"Goods": .40, "Transport": .45, "Realty": .45, "Services": .30}
 SEEDS = (42, 24, 77)
 
 
@@ -23,13 +22,14 @@ def rivals(chats, probabilities):
         for p, a in pairs:
             alt = max((q for q, b in pairs if b[:2] == a[:2] and b != a), default=0)
             q, other = max(((q, b) for q, b in pairs if b[:2] != a[:2]), default=(0, None))
-            relative = ratio(parse_amount(a.text), parse_amount(other.text)) if other else 0
+            relative = ratio(parse_amount(a.text)[0], parse_amount(other.text)[0]) if other else 0
             yield [p, alt, q, p - q, relative, a.turn - other.turn if other else 0]
 
 
-def matrix(chats, probabilities):
-    rows = [row for chat in chats for row in features(chat)]
-    return np.column_stack((np.asarray(rows, dtype=np.float32), list(rivals(chats, probabilities))))
+def matrices(chats, probabilities):
+    base, dialogue = zip(*(row for chat in chats for row in features(chat)))
+    x = np.asarray(base, dtype=np.float32)
+    return np.column_stack((x, list(rivals(chats, probabilities)))), np.column_stack((x, dialogue))
 
 
 def boost(x, y, iterations):
@@ -46,15 +46,20 @@ def boost(x, y, iterations):
 
 def fit(train):
     oof, text = fit_text(train)
-    return text, boost(matrix(train, oof), labels(train), 350)
+    stacked, extended = matrices(train, oof)
+    y = labels(train)
+    return text, boost(stacked, y, 350), boost(extended, y, 450)
 
 
 def scores(models, chats):
     if not any(chat.candidates for chat in chats):
         return np.empty(0)
-    text, rankers = models
-    x = matrix(chats, text_scores(text, chats))
-    return np.mean([m.predict_proba(x)[:, 1] for m in rankers], axis=0)
+    text, rankers, dialogue_rankers = models
+    stacked, extended = matrices(chats, text_scores(text, chats))
+    p = np.mean([m.predict_proba(stacked)[:, 1] for m in rankers], axis=0)
+    q = np.mean([m.predict_proba(extended)[:, 1] for m in dialogue_rankers], axis=0)
+    vertical = np.array([c.vertical for c in chats for _ in c.candidates])
+    return np.select([vertical == "Services", vertical == "Goods"], [q, .8 * p + .2 * q], default=p)
 
 
 class Decision(NamedTuple):
@@ -65,7 +70,7 @@ class Decision(NamedTuple):
     threshold: float
 
 
-def decide(chats, probabilities, *, rules=True, budget=True, thresholds=THRESHOLDS):
+def decide(chats, probabilities):
     n = sum(len(c.candidates) for c in chats)
     probabilities = np.asarray(probabilities)
     if probabilities.shape != (n,) or not np.isfinite(probabilities).all():
@@ -74,11 +79,11 @@ def decide(chats, probabilities, *, rules=True, budget=True, thresholds=THRESHOL
     result = []
     stream = iter(probabilities)
     for chat in chats:
-        threshold = thresholds[chat.vertical]
+        threshold = THRESHOLDS[chat.vertical]
         best = Decision(NONE, NONE, 0., 0., threshold)
         for span in chat.candidates:
             raw = float(next(stream))
-            value = adjust(chat, span, raw, budget=budget) if rules else raw
+            value = adjust(chat, span, raw)
             if best.span == NONE or value > best.score:
                 answer = span.text if value >= threshold else NONE
                 best = Decision(answer, span.text, raw, value, threshold)

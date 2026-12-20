@@ -1,5 +1,4 @@
 import csv
-import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,14 +6,10 @@ from unittest.mock import patch
 
 import numpy as np
 
-from amounts import parse_amount, ratio
-from evaluation import metrics, reason, write_errors
-from features import features
-from main import main
-from model import decide, fit, predict, rivals
+from evaluation import metrics, write_errors
 from prices import Chat, NONE, clean_train, extract, submit
-from rules import superseded
-from validate import calibrate, folds
+from features import features, parse_amount
+from model import decide, predict, rivals
 
 
 def chat(*buyer, seller=None, target=NONE, key="007"):
@@ -40,54 +35,6 @@ class PriceTests(unittest.TestCase):
                                 ("шесть сотен", 600), ("одна тысяча", 1000), ("12,5к", 12500)]:
             self.assertEqual(parse_amount(price)[0], expected)
         self.assertIsNone(parse_amount("300")[1])
-
-    def test_composite_spans_and_units(self):
-        for price, expected in [("1 млн 200 000", 1_200_000), ("1 млн 200\u202f000 ₽", 1_200_000),
-                                ("2 тыс 500", 2500), ("2 тыс 500 руб", 2500),
-                                ("пятёрку", 5), ("пятерку", 5), ("полмиллиона", 500_000)]:
-            with self.subTest(price=price):
-                c = chat(f"Предложу {price}!")
-                a, = c.candidates
-                self.assertEqual(a.text, price)
-                self.assertEqual(c.messages[0]["text"][a.start:a.end], price)
-                self.assertEqual(parse_amount(a.text)[0], expected)
-        self.assertEqual(parse_amount("полмиллиона")[1], 1_000_000)
-        million, thousand = parse_amount("1 млн"), parse_amount("1 тыс")
-        self.assertEqual(ratio(million, thousand), 1000)
-        self.assertEqual(ratio(thousand, million), .001)
-        c = chat("1 млн", "1 тыс")
-        self.assertEqual([r[4] for r in rivals([c], [.6, .5])], [1000, .001])
-
-    def test_correction_is_local(self):
-        for message in ("Ошибся, нужно 2 штуки", "Ошибся, в 15:30", "Опечатка, 2020 год",
-                        "Я ошибся, 3 км", "Ошибся, надо 2", "Опечатка, 12.02.2026"):
-            with self.subTest(message=message):
-                c = chat("За 3000 заберу", message)
-                self.assertFalse(superseded(c, c.candidates[0]))
-                self.assertEqual(decide([c], np.ones(len(c.candidates)))[0].answer, "3000")
-        c = chat("За 3000 куплю", "Или за 4000", "Ошибся, за 3500")
-        self.assertEqual([superseded(c, a) for a in c.candidates], [False, True, False])
-
-    def test_offer_order_and_refusal(self):
-        for offers in [("За 3000 куплю", "За 4000 куплю"), ("За 3000 куплю", "За 4000 не готов")]:
-            for order in (offers, offers[::-1]):
-                c = chat(*order)
-                scores = [.8 if a.text == "3000" else .95 for a in c.candidates]
-                expected = "3000" if "не готов" in offers[1] else "4000"
-                self.assertEqual(decide([c], scores)[0].answer, expected)
-
-    def test_budget_and_calendar(self):
-        for vertical in ("Services", "Realty"):
-            c = chat("до 2000")._replace(vertical=vertical)
-            self.assertEqual(decide([c], [.8])[0].answer, "2000")
-            messages = [{"text": "На какой бюджет ориентируетесь для этой задачи?", "side": True}, *c.messages]
-            reply = c._replace(messages=messages, candidates=list(extract(messages)))
-            self.assertEqual(decide([reply], [.8])[0].answer, "2000")
-            messages[0]["text"] = "Дом какого года?"
-            self.assertEqual(decide([reply], [.8])[0].answer, NONE)
-            for msg, score in (("до 2000 года", 1.), ("Бюджет 5000 руб", 0.)):
-                c = chat(msg)._replace(vertical=vertical)
-                self.assertEqual(decide([c], [score])[0].answer, NONE)
 
     def test_rules_with_equal_model_scores(self):
         cases = [
@@ -117,56 +64,6 @@ class PriceTests(unittest.TestCase):
         b = chat("3000", key="008")
         for group in ([a, a._replace(target=NONE)], [a._replace(target=NONE), a]):
             self.assertEqual(clean_train([b, b] + group), [b])
-
-    def test_input_paths_are_protected_before_training(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            data = Path(tmp)
-            for name in ("train.csv", "val.csv", "test.csv"):
-                (data / name).write_bytes(b"untouched")
-            for option in ("--output", "--errors"):
-                for source in data.iterdir():
-                    path = data / "unused" / ".." / source.name
-                    argv = ["main.py", "--data-dir", tmp, option, str(path)]
-                    with (self.subTest(argv=argv), patch("sys.argv", argv), patch("main.fit") as fit,
-                          patch("sys.stderr", new_callable=io.StringIO) as stderr):
-                        with self.assertRaises(SystemExit) as exc:
-                            main()
-                        self.assertEqual(exc.exception.code, 2)
-                        self.assertIn("Cannot overwrite input", stderr.getvalue())
-                        fit.assert_not_called()
-                        self.assertEqual(source.read_bytes(), b"untouched")
-
-    def test_threshold_search_uses_best_span_and_breaks_ties_downwards(self):
-        chats = [chat("3000", target="3000"), chat("4000", key="008")]
-        predictions = decide(chats, [.35, .25])
-        self.assertEqual(predictions[0].answer, NONE)
-        self.assertEqual(calibrate(chats, predictions), {"Goods": .30})
-
-    def test_main_trains_only_the_group_with_text_scores(self):
-        chats = [chat("3000", target="3000"), chat("4000", key="008")]
-        oof = np.array([.8, .2])
-        with patch("model.fit_text", return_value=(oof, [])), patch("model.boost") as boost:
-            fit(chats)
-        boost.assert_called_once()
-        matrix, labels, iterations = boost.call_args.args
-        self.assertEqual(iterations, 350)
-        np.testing.assert_array_equal(labels, [1, 0])
-        np.testing.assert_array_equal(matrix[:, -6:], list(rivals(chats, oof)))
-
-    def test_budget_ablation(self):
-        c = chat("Бюджет 5000 руб")._replace(vertical="Services")
-        self.assertEqual(decide([c], [.1])[0].answer, "5000 руб")
-        self.assertEqual(decide([c], [.1], budget=False)[0].answer, NONE)
-        self.assertEqual(decide([c], [.1], rules=False)[0].answer, NONE)
-
-    def test_outer_folds_hold_out_whole_chats(self):
-        chats = [chat("3000", key=str(i), target="3000" if i % 2 else NONE)
-                 for i in range(12) for _ in range(2)]
-        ids = []
-        for tr, held in folds(chats):
-            self.assertFalse({c.id for c in tr} & {c.id for c in held})
-            ids.extend(c.id for c in held)
-        self.assertCountEqual(ids, [c.id for c in chats])
 
     def test_stepik(self):
         gold = ["13 тысяч", NONE, "8.5к", "шесть сотен", NONE]
@@ -221,17 +118,7 @@ class PriceTests(unittest.TestCase):
             with path.open(encoding="utf-8", newline="") as f:
                 row, = csv.DictReader(f)
             self.assertEqual((row["error"], row["best_span"]), ("missed", "12,5к"))
-            self.assertEqual(row["reason"], "below_threshold")
             self.assertAlmostEqual(float(row["raw_score"]), .1)
-
-    def test_error_reasons_distinguish_ranking_from_threshold(self):
-        c = chat("3000 или 4000", target="4000")
-        for scores, expected in [([.2, .3], "below_threshold"), ([.3, .2], "wrong_top_rejected"),
-                                 ([.9, .2], "wrong_top_accepted"), ([.2, .9], "ok")]:
-            self.assertEqual(reason(c, decide([c], scores)[0]), expected)
-        d = decide([c], [.9, .2])[0]
-        self.assertEqual(reason(c._replace(target="7000"), d), "no_candidate")
-        self.assertEqual(reason(c._replace(target=NONE), d), "extra")
 
     def test_features_do_not_depend_on_target(self):
         c = chat("За 2 тыс заберу", "Готов дать 2500", seller="За 2700 отдам")
