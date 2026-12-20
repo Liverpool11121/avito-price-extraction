@@ -27,6 +27,3 @@ datasets/
 *.pkl
 *.joblib
 *.log
-/submission/
-/REVIEW.md
-/RESULTS.md
