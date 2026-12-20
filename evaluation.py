@@ -1,5 +1,4 @@
 import csv
-from collections import Counter
 
 import numpy as np
 
@@ -60,54 +59,21 @@ def error_type(target, answer):
     return "missed" if answer == NONE else "wrong_span"
 
 
-def reason(chat, decision):
-    if decision.answer == chat.target:
-        return "ok"
-    if chat.target == NONE:
-        return "extra"
-    if not any(a.text == chat.target for a in chat.candidates):
-        return "no_candidate"
-    if decision.span == chat.target:
-        return "below_threshold"
-    return "wrong_top_rejected" if decision.answer == NONE else "wrong_top_accepted"
-
-
-def diagnose(chats, decisions, cases):
-    causes = Counter()
-    totals, exact = Counter(), Counter()
-    for c, d in zip(chats, decisions, strict=True):
-        cause = reason(c, d)
-        if cause != "ok":
-            causes[cause] += 1
-        if c.target != NONE:
-            count = min(4, len({a[:2] for a in c.candidates}))
-            totals[count] += 1
-            exact[count] += int(cause == "ok")
-        if c.id in cases:
-            print(f"{c.id} | target={c.target} | best={d.span} | score={d.score:.3f} "
-                  f"| threshold={d.threshold:.2f} | answer={d.answer} | {cause}")
-    print("Errors", dict(causes))
-    for n in sorted(totals):
-        print(f"Positions {n}{'+' if n == 4 else ''} | price EM {exact[n]}/{totals[n]} "
-              f"({exact[n] / totals[n]:.2%})")
-
-
-def write_errors(path, chats, decisions):
-    fields = ["chat_id", "vertical", "target", "prediction", "error",
+def write_errors(path, chats, decisions, reference):
+    fields = ["chat_id", "vertical", "target", "fast", "fast_error", "prediction", "error",
               "best_span", "raw_score", "adjusted_score", "threshold", "positions",
-              "target_in_candidates", "target_in_buyer", "reason"]
+              "target_in_candidates", "target_in_buyer"]
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(fields)
-        for c, d in zip(chats, decisions, strict=True):
-            if d.answer == c.target:
+        for c, d, previous in zip(chats, decisions, reference, strict=True):
+            if previous == d.answer == c.target:
                 continue
             has_price = c.target != NONE
             covered = any(a.text == c.target for a in c.candidates)
             in_buyer = any(not m["side"] and c.target in m["text"] for m in c.messages)
-            writer.writerow([c.id, c.vertical, c.target,
+            writer.writerow([c.id, c.vertical, c.target, previous, error_type(c.target, previous),
                              d.answer, error_type(c.target, d.answer), d.span, d.raw, d.score,
                              d.threshold, len({a[:2] for a in c.candidates}),
-                             int(covered) if has_price else "", int(in_buyer) if has_price else "",
-                             reason(c, d)])
+                             int(covered) if has_price else "", int(in_buyer) if has_price else ""])

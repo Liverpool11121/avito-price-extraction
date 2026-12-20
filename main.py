@@ -2,58 +2,78 @@ import argparse
 from pathlib import Path
 from time import perf_counter
 
-from evaluation import diagnose, report, write_errors
-from model import fit, predict
-from prices import NONE, ROOT, clean_train, read, submit
+from baseline import predict_last, predict_none
+from evaluation import report, write_errors
+from prices import ROOT, clean_train, read, submit
+from ranker import fit_rank, rank_scores
+from stepik import FULL_THRESHOLDS, Scores, candidate_order, decide, predict
 
 
-def default_data_dir():
-    local = ROOT / "data"
-    return local if local.is_dir() else ROOT.parent / "data"
+def fit(train, *, fast=False, reuse=False, save=True):
+    nets = None
+    if not fast:
+        from neural import CHECKPOINT, train_neural
+        nets = train_neural(train, reuse=reuse, checkpoint=CHECKPOINT if save else None)
+    print("Training TF-IDF and CatBoost", flush=True)
+    return fit_rank(train, fast=fast), nets
 
 
-def same_file(a, b):
-    return a.resolve() == b.resolve() or (a.exists() and b.exists() and a.samefile(b))
+def score(models, chats):
+    trees, nets = models
+    order = candidate_order(chats)
+    arrays = rank_scores(trees, chats)
+    if nets is not None:
+        from neural import neural_scores
+        arrays.update(neural_scores(nets, chats))
+    return Scores(order=order, **arrays)
+
+
+def evaluate(val, scores, errors):
+    report("Always NONE", val, predict_none(val))
+    report("Last candidate", val, predict_last(val))
+    fast = predict(val, scores.fast())
+    report("Fast", val, fast)
+    if scores.bert is not None:
+        report("Fast, same thresholds", val, predict(val, scores.fast(), thresholds=FULL_THRESHOLDS))
+        report("Ranker", val, predict(val, scores))
+        report("Without rules", val, predict(val, scores, rules=False))
+    write_errors(errors, val, decide(val, scores), fast)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data-dir", type=Path, default=default_data_dir())
-    parser.add_argument("--output", type=Path, default=ROOT / "answer.csv")
-    parser.add_argument("--errors", type=Path, help="Optional validation error report")
-    parser.add_argument("--cases", nargs="+", help="Inspect val predictions for these chat IDs")
+    parser.add_argument("--fast", action="store_true", help="Only TF-IDF and two CatBoost ensembles")
+    parser.add_argument("--reuse-bert", action="store_true", help="Require compatible cached neural weights")
+    parser.add_argument("--output", type=Path, help="Defaults to answer.csv, or answer_fast.csv")
+    parser.add_argument("--errors", type=Path, help="Path to the validation error report")
     args = parser.parse_args()
-    has_val = (args.data_dir / "val.csv").is_file()
-    if (args.errors or args.cases) and not has_val:
-        parser.error("--errors and --cases require val.csv")
-    if args.errors and same_file(args.errors, args.output):
-        parser.error("--errors and --output must be different files")
-    for path in (args.output, args.errors):
+    if args.fast and args.reuse_bert:
+        parser.error("--fast does not use BERT")
+    suffix = "_fast" if args.fast else ""
+    output = args.output.resolve() if args.output else ROOT / f"answer{suffix}.csv"
+    errors = args.errors or output.with_name(f"val_errors{suffix}.csv")
+    if output.resolve() == errors.resolve():
+        parser.error("--output and --errors must refer to different files")
+
+    for path in (output, errors):
         for split in ("train", "val", "test"):
-            source = args.data_dir / f"{split}.csv"
-            if path and same_file(path, source):
-                parser.error(f"Cannot overwrite input file {source}")
+            source = ROOT / "data" / f"{split}.csv"
+            if path.resolve() == source.resolve() or (source.exists() and path.exists() and path.samefile(source)):
+                parser.error(f"Cannot overwrite {source}")
 
+    train = clean_train(read("train"))
+    val, test = read("val"), read("test")
     start = perf_counter()
-    train = clean_train(read("train", args.data_dir))
-    test = read("test", args.data_dir)
-    print("Training TF-IDF, logistic regression and CatBoost...", flush=True)
-    models = fit(train)
-    print(f"Training and data loading: {perf_counter() - start:.1f} s")
-    if has_val:
-        val = read("val", args.data_dir)
-        report("Always NONE", val, [NONE] * len(val))
-        report("Last candidate", val, [c.candidates[-1].text if c.candidates else NONE for c in val])
-        decisions = predict(models, val)
-        report("TF-IDF + LR + CatBoost", val, [d.answer for d in decisions])
-        if args.cases or args.errors:
-            diagnose(val, decisions, args.cases or [])
-        if args.errors:
-            write_errors(args.errors, val, decisions)
-
-    answers = [d.answer for d in predict(models, test)]
-    submit(test, answers, args.output)
-    print(f"Saved {len(answers)} answers to {args.output} ({answers.count(NONE)} NONE)")
+    models = fit(train, fast=args.fast, reuse=args.reuse_bert)
+    print(f"Fit {perf_counter() - start:.1f} s")
+    evaluate(val, score(models, val), errors)
+    start = perf_counter()
+    scores = score(models, test)
+    answers = predict(test, scores)
+    seconds = perf_counter() - start
+    print(f"Test inference {seconds:.2f} s ({seconds * 1000 / max(len(test), 1):.2f} s per 1000 chats)")
+    submit(test, answers, output)
+    print(f"{output} | {len(answers)} chats | errors in {errors}")
 
 
 if __name__ == "__main__":

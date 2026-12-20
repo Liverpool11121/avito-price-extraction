@@ -19,9 +19,7 @@ WORDS = (
 NUMBER = r"\d+(?:[.,'’]\d+|[ \xa0\u202f]\d{3}(?!\d))*"
 AMOUNT = rf"{NUMBER}|(?<!\w)(?:{WORDS})\b(?:\s+(?:{WORDS})\b)*"
 
-MILLIONS = r"(?:\d+[ \xa0\u202f]*(?:млн|мил|м|лям|миллион)|\b(?:миллион|лям|тысяч))"
-THOUSANDS = r"\d+[ \xa0\u202f]*(?:тыс|тысяч[аи]?|тыщ)[ \xa0\u202f]+\d{3}(?!\d)"
-AMOUNT = rf"{MILLIONS}[ \xa0\u202f]*{NUMBER}|{THOUSANDS}|{AMOUNT}"
+AMOUNT = rf"(?:\d+\s*(?:млн|мил|м|лям|миллион)|\b(?:миллион|лям|тысяч))[ \xa0]*\d+|{AMOUNT}"
 SCALE = r"тр|тыс(?:яч[аиу]?)?|тыщ[аиу]?|т|[кk]{1,2}|млн|мил[ль]?ион(?:а|ов)?|мил|мл|лям(?:а|ов)?|мр|м"
 CURRENCY = r"руб(?:лей|ля|ль)?|[рp]|рэ|доллар(?:а|ов)?|евро"
 PRICE = re.compile(
@@ -69,9 +67,9 @@ def extract(messages):
                 yield Candidate(i, start, end + 1, text[start:end + 1])
 
 
-def read(split, data_dir):
+def read(split):
     chats = []
-    with (data_dir / f"{split}.csv").open(encoding="utf-8-sig", newline="") as f:
+    with (ROOT / "data" / f"{split}.csv").open(encoding="utf-8-sig", newline="") as f:
         for row in csv.DictReader(f):
             messages = json.loads(row["payload"])
             chats.append(Chat(row["chat_id"], row["vertical"], messages,
@@ -91,7 +89,7 @@ def clean_train(chats):
     return [c for c in unique.values() if c.id not in conflicts]
 
 
-def submit(test, predictions, path=ROOT / "answer.csv"):
+def submit(test, predictions, filename="answer.csv"):
     header = ["chat_id", "target_price"]
     rows = []
     for c, prediction in zip(test, predictions, strict=True):
@@ -105,7 +103,7 @@ def submit(test, predictions, path=ROOT / "answer.csv"):
         rows.append([c.id, prediction])
     if len(set(c.id for c in test)) != len(rows):
         raise ValueError("Duplicate chat_id")
-    path = Path(path)
+    path = ROOT / filename
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", newline="", delete=False)
     pending = Path(tmp.name)
