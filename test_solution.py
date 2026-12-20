@@ -168,6 +168,14 @@ class PriceTests(unittest.TestCase):
             self.assertIn("слово" + groups[tr[0]], vocab)
             self.assertNotIn("слово" + groups[held[0]], vocab)
 
+    def test_qa_accepts_alternative_pairs(self):
+        import torch
+        from qa import span_loss
+
+        logits = torch.zeros(1, 2, 4)
+        targets = torch.tensor([[[1, 1], [2, 3], [-1, -1]]])
+        self.assertAlmostEqual(span_loss(logits, targets).item(), -.5 * np.log(2 / 16))
+
     def test_incompatible_cache_fails_before_training(self):
         from neural import train_neural
 

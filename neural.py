@@ -2,6 +2,7 @@ import hashlib
 import json
 import random
 import time
+from copy import deepcopy
 
 import numpy as np
 import torch
@@ -98,8 +99,8 @@ def fit(model, tokenizer, train, epochs):
 
 
 CHECKPOINT = CACHE / "neural.pt"
-CONFIG = {"revision": REVISION, "ranker_epochs": 3,
-          "ranker_seed": 42, "version": 1}
+CONFIG = {"revision": REVISION, "ranker_epochs": 3, "qa_epochs": 2,
+          "ranker_seed": 42, "qa_seed": 17, "version": 1}
 
 
 def signature(train, tokenizer):
@@ -110,9 +111,11 @@ def signature(train, tokenizer):
     return dict(CONFIG, train=digest.hexdigest(), tokenizer=hashlib.sha256(vocab).hexdigest())
 
 
-def train_neural(train, *, reuse=False, checkpoint=CHECKPOINT):
+def train_neural(train, *, reuse=False, checkpoint=CHECKPOINT, with_qa=True):
+    from qa import Extractor, encode_qa, fit_qa
+
     if reuse and (checkpoint is None or not checkpoint.is_file()):
-        raise FileNotFoundError(f"Missing {checkpoint}. Run without --reuse-bert to train the ranker.")
+        raise FileNotFoundError(f"Missing {checkpoint}. Run without --reuse-bert to train both networks.")
     torch.set_num_threads(5)
     tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=REVISION)
     config = signature(train, tokenizer)
@@ -120,6 +123,9 @@ def train_neural(train, *, reuse=False, checkpoint=CHECKPOINT):
         saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
         if saved["config"] != config:
             raise ValueError("Incompatible neural checkpoint. Run without --reuse-bert.")
+        if with_qa and "qa" not in saved:
+            raise ValueError("No QA weights. Train with --full without --reuse-bert.")
+
     torch.manual_seed(CONFIG["ranker_seed"])
     random.seed(CONFIG["ranker_seed"])
     ranker = Ranker()
@@ -128,12 +134,30 @@ def train_neural(train, *, reuse=False, checkpoint=CHECKPOINT):
     else:
         fit(ranker, tokenizer, train, CONFIG["ranker_epochs"])
 
+    qa = None
+    if with_qa:
+        torch.manual_seed(CONFIG["qa_seed"])
+        random.seed(CONFIG["qa_seed"])
+        qa = Extractor(deepcopy(ranker.bert))
+        if reuse:
+            qa.load_state_dict(saved["qa"])
+        else:
+            rows, _ = encode_qa(train, tokenizer, training=True)
+            fit_qa(qa, rows, CONFIG["qa_epochs"])
     if not reuse and checkpoint is not None:
         checkpoint.parent.mkdir(exist_ok=True, parents=True)
-        torch.save(dict(config=config, ranker=ranker.state_dict()), checkpoint)
-    return tokenizer, ranker
+        bundle = dict(config=config, ranker=ranker.state_dict())
+        if qa is not None:
+            bundle["qa"] = qa.state_dict()
+        torch.save(bundle, checkpoint)
+    return tokenizer, ranker, qa
 
 
 def neural_scores(models, chats):
-    tokenizer, ranker = models
-    return dict(bert=predict(ranker, encode(chats, tokenizer)))
+    from qa import encode_qa, predict_qa
+
+    tokenizer, ranker, qa = models
+    scores = dict(bert=predict(ranker, encode(chats, tokenizer)))
+    if qa is not None:
+        scores["qa"] = predict_qa(qa, encode_qa(chats, tokenizer))
+    return scores

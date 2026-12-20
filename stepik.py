@@ -86,19 +86,20 @@ class Scores:
     extended: np.ndarray
     context: np.ndarray | None = None
     bert: np.ndarray | None = None
+    qa: np.ndarray | None = None
 
     def check(self, chats):
         if self.order != candidate_order(chats):
             raise ValueError("Candidate order does not match model scores")
         if self.bert is not None and self.context is None:
             raise ValueError("Full ensemble requires context scores")
-        for name in ("stacked", "extended", "context", "bert"):
+        for name in ("stacked", "extended", "context", "bert", "qa"):
             p = getattr(self, name)
             if p is not None and (p.shape != (len(self.order),) or not np.isfinite(p).all()):
                 raise ValueError(f"Invalid scores for {name}")
 
     def fast(self):
-        return replace(self, context=None, bert=None)
+        return replace(self, context=None, bert=None, qa=None)
 
 
 class Decision(NamedTuple):
@@ -125,8 +126,12 @@ def decide(chats, scores, *, rules=True, thresholds=None):
         for span in chat.candidates:
             if v == "Services":
                 p = scores.extended[k]
+                if scores.qa is not None:
+                    p = .9 * p + .1 * scores.qa[k]
             elif v == "Realty":
                 p = scores.stacked[k]
+                if scores.qa is not None:
+                    p = .7 * p + .3 * scores.qa[k]
             elif v == "Goods":
                 p = .8 * base[k] + .2 * scores.extended[k]
             else:
