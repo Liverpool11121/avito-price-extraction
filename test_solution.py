@@ -8,14 +8,13 @@ from unittest.mock import patch
 import numpy as np
 
 from amounts import parse_amount, ratio
-from ensemble import blend
 from evaluation import metrics, reason, write_errors
 from features import features
 from main import main
 from model import decide, fit, predict, rivals
 from prices import Chat, NONE, clean_train, extract, submit
 from rules import superseded
-from validate import ENSEMBLE, FIRST, calibrate, folds, tune
+from validate import calibrate, folds
 
 
 def chat(*buyer, seller=None, target=NONE, key="007"):
@@ -143,11 +142,6 @@ class PriceTests(unittest.TestCase):
         self.assertEqual(predictions[0].answer, NONE)
         self.assertEqual(calibrate(chats, predictions), {"Goods": .30})
 
-    def test_thresholds_are_selected_separately_for_each_model(self):
-        chats = [chat("3000", target="3000"), chat("4000", key="008")]
-        thresholds = tune(chats, {FIRST: [.35, .25], ENSEMBLE: [.65, .51]})
-        self.assertEqual(thresholds, {FIRST: {"Goods": .30}, ENSEMBLE: {"Goods": .55}})
-
     def test_main_trains_only_the_group_with_text_scores(self):
         chats = [chat("3000", target="3000"), chat("4000", key="008")]
         oof = np.array([.8, .2])
@@ -159,8 +153,7 @@ class PriceTests(unittest.TestCase):
         np.testing.assert_array_equal(labels, [1, 0])
         np.testing.assert_array_equal(matrix[:, -6:], list(rivals(chats, oof)))
 
-    def test_blending_and_ablation(self):
-        np.testing.assert_allclose(blend(np.array([1., 0.]), np.array([0., 1.])), [.25, .75])
+    def test_budget_ablation(self):
         c = chat("Бюджет 5000 руб")._replace(vertical="Services")
         self.assertEqual(decide([c], [.1])[0].answer, "5000 руб")
         self.assertEqual(decide([c], [.1], budget=False)[0].answer, NONE)

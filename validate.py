@@ -9,8 +9,6 @@ from main import default_data_dir
 from model import THRESHOLDS, decide, fit, scores
 from prices import NONE, clean_train, read
 
-FIRST = "TF-IDF + LR + CatBoost"
-ENSEMBLE = "Ensemble"
 GRID = [i / 100 for i in range(20, 66, 5)]
 
 
@@ -56,63 +54,37 @@ def changes(name, chats, before, after):
     print(f"{name} | fixed={(~old & new).sum()} lost={(old & ~new).sum()}")
 
 
-def score_split(train, held, experiment=False):
-    first = scores(fit(train), held)
-    results = {FIRST: first}
-    if experiment:
-        from ensemble import ensemble_scores
-        results[ENSEMBLE] = ensemble_scores(train, held, first)
-    return results
-
-
-def tune(chats, results):
-    return {name: calibrate(chats, decide(chats, values)) for name, values in results.items()}
-
-
-def evaluate(chats, results, thresholds):
-    decisions = {}
-    for name, values in results.items():
-        decisions[name] = decide(chats, values, thresholds=thresholds[name])
-        show(name, chats, decisions[name])
-    if ENSEMBLE in decisions:
-        changes("Ensemble vs first", chats, decisions[FIRST], decisions[ENSEMBLE])
-    return decisions
-
-
-def pooled_oof(train, n=4, experiment=False):
-    chats, parts = [], {}
+def pooled_oof(train, n=4):
+    chats, parts = [], []
     for i, (tr, held) in enumerate(folds(train, n), 1):
         print(f"Fold {i}/{n} | train {len(tr)} | held out {len(held)}", flush=True)
-        for name, values in score_split(tr, held, experiment).items():
-            parts.setdefault(name, []).append(values)
+        parts.append(scores(fit(tr), held))
         chats.extend(held)
-    results = {name: np.concatenate(arrays) for name, arrays in parts.items()}
-    thresholds = tune(chats, results)
-    print("Selected on pooled OOF", thresholds)
-    evaluate(chats, results, thresholds)
-    return thresholds
+    values = np.concatenate(parts)
+    selected = calibrate(chats, decide(chats, values))
+    print("Selected on pooled OOF", selected)
+    show("Pooled OOF", chats, decide(chats, values, thresholds=selected))
+    return selected
 
 
 def nested(train):
-    chats, first, mixed = [], [], []
+    chats, decisions = [], []
     for i, (tr, held) in enumerate(folds(train), 1):
-        learn, tune_set = next(folds(tr))
-        thresholds = tune(tune_set, score_split(learn, tune_set, experiment=True))
+        learn, tune = next(folds(tr))
+        thresholds = calibrate(tune, decide(tune, scores(fit(learn), tune)))
         print(f"Fold {i} | {thresholds}", flush=True)
-        decisions = evaluate(held, score_split(tr, held, experiment=True), thresholds)
+        result = decide(held, scores(fit(tr), held), thresholds=thresholds)
+        show("Held out", held, result)
         chats.extend(held)
-        first.extend(decisions[FIRST])
-        mixed.extend(decisions[ENSEMBLE])
-    show("Pooled first", chats, first)
-    show("Pooled ensemble", chats, mixed)
-    changes("Pooled ensemble vs first", chats, first, mixed)
+        decisions.extend(result)
+    show("Nested", chats, decisions)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", type=Path, default=default_data_dir())
-    parser.add_argument("--mode", choices=("oof", "val", "compare", "nested"), default="oof")
-    parser.add_argument("--folds", type=int, choices=(2, 4), default=4, help="Folds for oof or compare")
+    parser.add_argument("--mode", choices=("oof", "val", "nested"), default="oof")
+    parser.add_argument("--folds", type=int, choices=(2, 4), default=4, help="Folds for oof")
     args = parser.parse_args()
     train = clean_train(read("train", args.data_dir))
     if args.mode == "nested":
@@ -120,17 +92,14 @@ def main():
     if args.mode == "oof":
         return pooled_oof(train, args.folds)
 
-    experiment = args.mode == "compare"
-    thresholds = pooled_oof(train, args.folds, experiment=True) if experiment else {FIRST: THRESHOLDS}
     val = read("val", args.data_dir)
-    print("Full val")
-    results = score_split(train, val, experiment)
-    final = evaluate(val, results, thresholds)[FIRST]
-    raw = decide(val, results[FIRST], rules=False, thresholds=thresholds[FIRST])
-    no_budget = decide(val, results[FIRST], budget=False, thresholds=thresholds[FIRST])
-    show("First without adjust", val, raw)
+    values = scores(fit(train), val)
+    final = decide(val, values)
+    raw = decide(val, values, rules=False)
+    show("TF-IDF + LR + CatBoost", val, final)
+    show("Without rules", val, raw)
     changes("All rules", val, raw, final)
-    changes("Budget and offer rules in Realty/Services", val, no_budget, final)
+    changes("Budget rules", val, decide(val, values, budget=False), final)
 
 
 if __name__ == "__main__":
